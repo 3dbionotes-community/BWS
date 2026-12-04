@@ -23,6 +23,8 @@ from django.shortcuts import get_object_or_404
 from django.db.models import Case, When, Value, BooleanField
 from haystack.query import SearchQuerySet
 import time
+from .localres_table import get_table as get_localres_table
+from .validation_tracks import get_chain_tracks, HIDDEN_ALGORITHMS
 
 logger = logging.getLogger(__name__)
 
@@ -87,6 +89,8 @@ def validate_chain_id(chain_id):
 def raise_if_path_traversal_attempt(path, filepath):
     if not os.path.commonprefix([filepath, path]) == path:
         raise Exception("Path Traversal Attempt")
+
+
 class PdbEntryAllAnnFromMapView(APIView, PdbEntryAnnFromMapsUtils):
     """
     Retrieve an annotation entry `details`.
@@ -94,18 +98,28 @@ class PdbEntryAllAnnFromMapView(APIView, PdbEntryAnnFromMapsUtils):
 
     def get(self, request, pdb_id, chain_id, modified_model=None, format=None):
         """
-        Get all map derived annotations related to one pdb_id, chain_id
+        Get all map derived annotations (per-residue validation tracks) of one pdb_id, chain_id
         """
         pdb_id = pdb_id.lower()
         if response := validate_pdb_id(pdb_id):
             return response
         if response := validate_chain_id(chain_id):
             return response
+
+        if modified_model is None:
+            # Prepared offline by `manage.py build_validation_tracks`
+            tracks = get_chain_tracks(VALIDATION_TRACKS_DIR, pdb_id, chain_id)
+            if not tracks:
+                return not_found_resp(pdb_id)
+            return Response(tracks)
+
+        # Modified models (pdb-redo, isolde): previous behaviour, from .aa.pdb files on disk
         responseData = []
-        if modified_model is not None:
-            pdb_id = pdb_id + "." + modified_model
+        pdb_id = pdb_id + "." + modified_model
         for algFamily in ANN_TYPES_DICT:
             for algoName in ANN_TYPES_DICT[algFamily]:
+                if algoName in HIDDEN_ALGORITHMS:
+                    continue
                 modifiedPdbFname = ANN_TYPES_DICT[algFamily][algoName] % {
                     "pdb_id": pdb_id
                 }
@@ -122,35 +136,9 @@ class PdbEntryAllAnnFromMapView(APIView, PdbEntryAnnFromMapsUtils):
                         responseData.append(algoDataDict)
 
         if len(responseData) == 0:
-            logger.debug("Not found %s", pdb_id + "/" + chain_id)
-            #   Request EMV WebService to calculate the EMV scores
-            #   This is an asyncronous call for computation. User must query again in the future to get results
-            q_path = EMV_WS_URL + "/" + EMV_WS_PATH + "/" + pdb_id + "/" + chain_id + "/"
-            logger.debug(
-                "Requesting EMV WebService to calculate the EMV scores %s",
-                q_path)
-            try:
-                headers = {'accept': 'application/json'}
-                resp = requests.get(q_path, headers=headers, timeout=(2, 5))
-
-                logger.debug("EMV WS-query: %s", resp.url)
-                logger.debug("WS-response: %s, %s", resp.status_code,
-                             resp.json())
-                if resp:
-                    dresp = HttpResponse(
-                        content=resp.content,
-                        status=resp.status_code,
-                        content_type=resp.headers['Content-Type'])
-                    return dresp
-            except Exception as exc:
-                logger.exception(exc)
-
             return not_found_resp(pdb_id)
-
         return Response(responseData)
 
-
-#  ######################################################################
 
 class RefinedModelMethodViewSet(viewsets.GenericViewSet,
                                 mixins.ListModelMixin, mixins.RetrieveModelMixin
@@ -197,6 +185,21 @@ class RefinedModelViewSet(viewsets.GenericViewSet,
     ordering_fields = ['method', 'emdbId', 'pdbId']
     ordering = ['method']
 
+    def get_queryset(self):
+        queryset = super().get_queryset()
+        pdbId = self.request.query_params.get('pdbId')
+        method_name = self.request.query_params.get('method')
+        emdbId = self.request.query_params.get('emdbId')
+        if pdbId:
+            queryset = queryset.filter(pdbId__exact=pdbId)
+        if method_name:
+            method = RefinedModelMethod.objects.filter(name__iexact=method_name).first()
+            if method:
+                queryset = queryset.filter(method__exact=method.id)
+        if emdbId:
+            queryset = queryset.filter(emdbId__exact=emdbId)
+        return queryset
+    
 
 class TopicViewSet(viewsets.GenericViewSet,
                    mixins.ListModelMixin, mixins.RetrieveModelMixin
@@ -230,164 +233,6 @@ class StructureToTopicViewSet(viewsets.GenericViewSet,
         'topic__name', 'structure__pdbId', 'structure__emdbId__dbId'
     ]
     ordering = ['topic']
-
-
-class FunPDBeEntryListView(APIView):
-    """
-    Retrieve a list of all FunPDBe entries.
-    """
-
-    def get(self, request, format=None):
-        """
-        Get a list of entries
-        """
-        path = FUNPDBE_DATA_PATH
-        entries = []
-        try:
-            logger.debug("Reading data folder: %s", path)
-            for root, dirs, data_files in os.walk(path):
-                for file in data_files:
-                    entries.append({
-                        "entry": {
-                            "pdb": os.path.basename(file).split(".", 1)[0][:4],
-                            "filename": file
-                        }
-                    })
-
-        except (Exception) as exc:
-            logger.exception(exc)
-
-        return Response(entries)
-
-
-class FunPDBeEntryByPDBView(APIView):
-    """
-    Retrieve a FunPDBe JSON file for the PDB entry
-    """
-
-    def get(self, request, pdb_id, format=None):
-        pdb_id = pdb_id.lower()
-        if response := validate_pdb_id(pdb_id):
-            return response
-        path = os.path.join(FUNPDBE_DATA_PATH, pdb_id[1:3])
-        entries = []
-        try:
-            logger.debug("Reading data folder: %s", path)
-            data_files = [
-                x for x in os.listdir(path)
-                if x.startswith(pdb_id) and x.endswith("-emv.json")
-            ]
-
-            if not data_files:
-                return not_found_resp(pdb_id)
-
-            for file in data_files:
-                entries.append({
-                    "entry": {
-                        "pdb": os.path.basename(data_files[0]).split(".",
-                                                                     1)[0],
-                        "filename": file
-                    }
-                })
-
-            filepath = os.path.join(path, data_files[0])
-            raise_if_path_traversal_attempt(path, filepath)
-            with open(filepath) as json_file:
-                data = json.load(json_file)
-
-        except (Exception) as exc:
-            logger.exception(exc)
-            return not_found_resp(pdb_id)
-
-        return Response(data)
-
-
-def getEmdbMappings(pdb_id):
-    """
-    Find all PDB models fitted in a volume map, by EMDB ID
-    Use the 3DBionotes API:
-        https://3dbionotes.cnb.csic.es/api/mappings/PDB/EMDB/7a02/
-    """
-
-    pdb_id = pdb_id.lower()
-    # Validate pdb_id to prevent SSRF
-    if not re.match(REGEX_PDB_ID, pdb_id):
-        raise ValueError("Invalid pdb_id format")
-    url = BIONOTES_URL + "/" + MAPPINGS_WS_PATH + "/PDB/EMDB/" + pdb_id
-    logger.debug("Check Bionotes WS for EMDB mappings for %s", pdb_id)
-    logger.debug("WS-qry: %s", url)
-    try:
-        headers = {'accept': 'application/json'}
-        resp = requests.get(url, headers=headers, timeout=(HTTP_TIMEOUT))
-        jresp = resp.json()
-
-        logger.debug("WS-response: %s, %s", resp.status_code, jresp)
-        if not resp.status_code == 200:
-            return []
-        return jresp[pdb_id]
-
-    except Exception as exc:
-        logger.exception(exc)
-
-
-def getPdbMappings(emdb_id):
-    """
-    Find all EMDB volume maps with fitted atomic models, by PDB ID
-    Use the 3DBionotes API:
-        https://3dbionotes.cnb.csic.es/api/mappings/EMDB/PDB/EMD-2810
-    """
-    url = BIONOTES_URL + "/" + MAPPINGS_WS_PATH + "/EMDB/PDB/" + emdb_id
-    logger.debug("Check Bionotes WS for PDB mappings for %s", emdb_id)
-    logger.debug("WS-qry: %s", url)
-    try:
-        headers = {'accept': 'application/json'}
-        resp = requests.get(url, headers=headers, timeout=(2, 5))
-        jresp = resp.json()
-
-        logger.debug("WS-response: %s, %s", resp.status_code, jresp)
-        if not resp.status_code == 200:
-            return []
-        return jresp[emdb_id]
-
-    except Exception as exc:
-        logger.exception(exc)
-
-class FunPDBeEntryByPDBMethodView(APIView):
-    """
-    Retrieve a JSON file with EMV validation data for the PDB entry
-    by validation method
-    """
-
-    def get(self, request, pdb_id, method, format=None):
-        pdb_id = pdb_id.lower()
-        if response := validate_pdb_id(pdb_id):
-            return response
-        volmaps = getEmdbMappings(pdb_id)
-        if volmaps:
-            # there should be only one
-            emdb_id = volmaps[0]
-            path = os.path.join(EMDB_DATA_DIR, emdb_id.lower())
-            try:
-                logger.debug("Reading data folder: %s", path)
-                # emd-31319_7ey8_emv_mapq.json
-                data_files = [
-                    x for x in os.listdir(path)
-                    if x.startswith(emdb_id.lower() + '_' +
-                                    pdb_id) and x.endswith(method + '.json')
-                ]
-                if data_files:
-                    # there should be only one
-                    filepath = os.path.join(path, data_files[0])
-                    raise_if_path_traversal_attempt(path, filepath)
-                    with open(filepath, 'r') as jfile:
-                        data = jfile.read()
-                    response = HttpResponse(content=data)
-                    response['Content-Type'] = 'application/json'
-                    return response
-            except (Exception) as exc:
-                logger.exception(exc)
-
-        return Response(status=status.HTTP_404_NOT_FOUND)
 
 
 class SampleEntitySet(viewsets.GenericViewSet,
@@ -446,11 +291,12 @@ class PdbEntryFilter(filters.FilterSet):
     is_sybody = filters.BooleanFilter(method='filter_by_is_sybody', label='Is sybody')
     is_idr = filters.BooleanFilter(method='filter_by_is_idr', label='Is IDR')
     is_pdb_redo = filters.BooleanFilter(method='filter_by_is_pdb_redo', label='Is PDB-REDO')
+    is_ceres = filters.BooleanFilter(method='filter_by_is_ceres', label='Is CERES')
     is_nmr = filters.BooleanFilter(method='filter_by_is_nmr', label='Is NMR')
 
     class Meta:
         model = PdbEntry
-        fields = ['is_antibody', 'is_nanobody', 'is_sybody', 'is_idr', 'is_pdb_redo', 'is_nmr']
+        fields = ['is_antibody', 'is_nanobody', 'is_sybody', 'is_idr', 'is_pdb_redo', 'is_ceres', 'is_nmr']
 
     def filter_by_is_antibody(self, queryset, name, value):
         kwords = ['antibody', 'antibodies', 'fab', 'heavy', 'light']
@@ -471,6 +317,11 @@ class PdbEntryFilter(filters.FilterSet):
         pdb_redo_source = RefinedModelSource.objects.get(name='PDB-REDO')
         pdb_redo_models = RefinedModel.objects.filter(pdbId=models.OuterRef('pk'), source=pdb_redo_source)
         return queryset.annotate(has_pdb_redo=models.Exists(pdb_redo_models)).filter(has_pdb_redo=value)
+
+    def filter_by_is_ceres(self, queryset, name, value):
+        ceres_source = RefinedModelSource.objects.get(name='CERES')
+        ceres_models = RefinedModel.objects.filter(pdbId=models.OuterRef('pk'), source=ceres_source)
+        return queryset.annotate(has_ceres=models.Exists(ceres_models)).filter(has_ceres=value)
     
     def filter_by_is_idr(self, queryset, name, value):
         ligand_well_exists = models.Exists(LigandEntity.objects.filter(pdbentry=models.OuterRef('pk'), well__isnull=False))
@@ -511,7 +362,7 @@ class PdbEntryViewSet(viewsets.ReadOnlyModelViewSet):
     serializer_class = PdbEntryExportSerializer
     filter_backends = (filters.DjangoFilterBackend, OrderingFilter)
     filterset_class = PdbEntryFilter
-    filterset_fields = ['is_antibody', 'is_nanobody', 'is_sybody', 'is_idr', 'is_pdb_redo', 'is_nmr']
+    filterset_fields = ['is_antibody', 'is_nanobody', 'is_sybody', 'is_idr', 'is_pdb_redo', 'is_ceres', 'is_nmr']
     ordering_fields = ['dbId', 'title', 'relDate', 'emdbs__dbId']
     ordering = ['-relDate']
 
@@ -552,6 +403,7 @@ class AutocompleteAPIView(APIView):
             return Response({
                 'results': []
             })
+
 
 class LigandsSectionViewSet(viewsets.ReadOnlyModelViewSet):
     serializer_class = LigandEntitySerializer
@@ -887,20 +739,28 @@ class EmvMapQDataAveragesView(APIView):
         return Response(content, status=status.HTTP_404_NOT_FOUND)
 
 
-def _getConsensusData(db_id):
-    # <EMDB-ID>_emv_localresolution_stats.json
+def _getLocalResTable():
+    """Global consensus resolution table."""
+    return get_localres_table(
+        os.path.join(EMDB_DATA_DIR, 'statistics', LOCALRES_HISTORY_FILE))
+
+
+def _getEntryStatsJson(db_id):
+    """
+    EMV stats JSON of the entry (<EMDB-ID>_emv_localresolution_stats.json).
+    Optional: only used for sampling, version and warnings. Numbers come from the table.
+    Returns None if non existant.
+    """
     fileName = os.path.join(
-        EMDB_DATA_DIR, db_id, "%s_emv_%s.json" % (
-            db_id,
-            'localresolution_cons',
-        ))
+        EMDB_DATA_DIR, db_id, "%s_emv_localresolution_stats.json" % db_id)
     try:
         with open(fileName, 'r') as jfile:
-            jdata = json.load(jfile)
+            return json.load(jfile)
+    except FileNotFoundError:
+        return None
     except (Exception) as exc:
-        logger.exception(exc)
-        raise Exception(exc)
-    return jdata
+        logger.warning("Could not read %s: %s", fileName, exc)
+        return None
 
 
 class EmvDataLocalresConsensus(APIView):
@@ -909,61 +769,45 @@ class EmvDataLocalresConsensus(APIView):
 
     def get(self, request, **kwargs):
         """
-        Get the consensus of all EMV local resolution methods by DB ID
-        db_id : PDB | EMDB
+        Consensus of all EMV local resolution methods by EMDB ID.
+        From global table (same as ranking).
         """
+        db_id = self.kwargs.get('db_id', '').lower()
         try:
-            if 'db_id' in self.kwargs:
-                db_id = self.kwargs['db_id'].lower()
-            jdata = _getConsensusData(db_id)
-
-            jout = {
-                "resource": jdata['resource'],
-                "method_type": jdata["method_type"],
-                "software_version": jdata["software_version"],
-                "entry": jdata["entry"],
-                "data": {
-                    "sampling": jdata["data"]["sampling"],
-                    "threshold": 2,
-                },
-                "warnings": jdata["warnings"],
-                "errors": jdata["errors"]
-            }
-            metrics = []
-            for metric in jdata["data"]["metrics"]:
-                metric["unit"] = "Angstrom"
-                metrics.append(metric)
-            jout["data"]["metrics"] = metrics
-
-            return Response(jout, status=status.HTTP_200_OK)
+            table = _getLocalResTable()
         except (Exception) as exc:
             logger.exception(exc)
             return not_found_resp(db_id)
 
+        row = table.get(db_id)
+        if row is None:
+            return not_found_resp(db_id)
 
-def _getLocalResDBRank(resolution):
-    """
-        Find the position (rank) in the local resolution stats file by resolution
-    """
-    dataFile = os.path.join(EMDB_DATA_DIR, 'statistics', LOCALRES_HISTORY_FILE)
-    resolutionList = []
-    try:
-        with open(dataFile) as csv_file:
-            csv_reader = csv.reader(csv_file, delimiter='\t')
-            for row in csv_reader:
-                resolutionList.append(float(row[1]))
-    except (Exception) as exc:
-        logger.exception(exc)
-        raise Exception("Could not find %s" % dataFile)
+        stats = _getEntryStatsJson(db_id) or {}
+        stats_data = stats.get("data", {})
 
-    resolutionList.sort()
-    position = 0
-    for item in resolutionList:
-        if resolution < item:
-            break
-        else:
-            position = position + 1
-    return int(position / len(resolutionList) * 100)
+        data = {"threshold": 2}
+        if "sampling" in stats_data:
+            data["sampling"] = stats_data["sampling"]
+        data["metrics"] = [
+            {"resolutionMedian": row.median, "unit": "Angstrom"},
+            {"quartile25": row.quartile25, "unit": "Angstrom"},
+            {"quartile75": row.quartile75, "unit": "Angstrom"},
+        ]
+
+        content = {
+            "resource": "EMV-LocalResolution-Consensus",
+            "method_type": "Local Resolution Consensus",
+            "software_version": stats.get("software_version", "0.7.2"),
+            "entry": {
+                "date": table.date,
+                "volume_map": db_id,
+            },
+            "data": data,
+            "warnings": stats.get("warnings", []),
+            "errors": stats.get("errors", []),
+        }
+        return Response(content, status=status.HTTP_200_OK)
 
 
 class EmvDataLocalresRank(APIView):
@@ -972,33 +816,33 @@ class EmvDataLocalresRank(APIView):
 
     def get(self, request, **kwargs):
         """
-        Get position of query entry respect all entries in DB ordered by the consensus of all localresolution EMV
-        db_id : PDB | EMDB
+        Position of the entry with respect to the global table:
+        % of total entries with median <= evaluted entry median.
         """
+        db_id = self.kwargs.get('db_id', '').lower()
         try:
-            if 'db_id' in self.kwargs:
-                db_id = self.kwargs['db_id'].lower()
-            jdata = _getConsensusData(db_id)
-            for metric in jdata['data']['metrics']:
-                if 'resolutionMedian' in metric:
-                    resolution = metric['resolutionMedian']
-                    rank = _getLocalResDBRank(resolution)
+            table = _getLocalResTable()
         except (Exception) as exc:
             logger.exception(exc)
-            return (not_found_resp(db_id))
+            return not_found_resp(db_id)
+
+        row = table.get(db_id)
+        if row is None:
+            return not_found_resp(db_id)
 
         content = {
             "resource": "EMV-LocalResolution-DB_Rank",
             "method_type": "Local Resolution",
-            "software_version": "0.7.0",
+            "software_version": "0.7.2",
             "entry": {
-                "date": datetime.today().strftime("%Y-%m-%d"),
-                "volume_map": "%s" % (db_id),
+                "date": table.date,
+                "volume_map": db_id,
             },
             "data": {
-                "resolution": resolution,
-                "rank": rank
-            }
+                "resolution": row.median,
+                "rank": table.rank(row.median),
+                "n_entries": len(table.rows),
+            },
         }
         return Response(content, status=status.HTTP_200_OK)
 

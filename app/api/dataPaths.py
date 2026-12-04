@@ -10,11 +10,11 @@ PATH_TOOLS = "/tools"
 EMDB_BASEDIR = 'emdbs'
 EMDB_DATA_DIR = os.path.join(PATH_DATA, EMDB_BASEDIR)
 
-EMV_BASEDIR = 'emv'
+EMV_BASEDIR = 'emv' #To migrate ( -> VRS)
 EMV_DATA_DIR = os.path.join(PATH_DATA, EMV_BASEDIR)
 
-FUNPDBE_BASEDIR = "funpdbe"
-FUNPDBE_DATA_PATH = os.path.join(PATH_DATA, FUNPDBE_BASEDIR)
+VALIDATION_TRACKS_BASEDIR = 'validation-tracks'
+VALIDATION_TRACKS_DIR = os.path.join(PATH_DATA, VALIDATION_TRACKS_BASEDIR)
 
 THORN_BASEDIR = "coronavirus_structural_task_force/"
 THORN_DATA_DIR = os.path.join(PATH_DATA, THORN_BASEDIR)
@@ -47,6 +47,7 @@ URL_NCBI_TAXONOMY = "https://www.ncbi.nlm.nih.gov/Taxonomy/Browser/wwwtax.cgi?id
 URL_PDB_REDO = 'https://pdb-redo.eu/'
 URL_PDB_REDO_QUERY = '/pdb_redo/'
 URL_CSTF = 'https://insidecorona.net/'
+URL_PHENIX_STATUS = 'https://cci.lbl.gov/ceres/'
 URL_PHENIX_CERES = 'https://cci.lbl.gov/ceres'
 URL_PHENIX_CERES_QUERY = ''
 URL_LIGAND_IMAGE_EBI = "https://www.ebi.ac.uk/pdbe/static/files/pdbechem_v2/"
