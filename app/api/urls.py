@@ -26,15 +26,6 @@ urlpatterns = [
         r"^pdbAnnotFromMap/all/(?P<pdb_id>\d\w{3})/(?P<chain_id>\w{1})/?(?P<modified_model>(pdb-redo|isolde))?/$",
         views.PdbEntryAllAnnFromMapView.as_view(),
     ),
-    # Validation annotations for FunPDBe
-    re_path(r"^funpdbe/$", views.FunPDBeEntryListView.as_view()),
-    re_path(
-        r"^funpdbe/(?P<pdb_id>\d[a-zA-Z]\w{2})/$", views.FunPDBeEntryByPDBView.as_view()
-    ),
-    re_path(
-        r"^funpdbe/(?P<pdb_id>\d[a-zA-Z]\w{2})/(?P<method>(deepres|monores|blocres|mapq|fscq))/$",
-        views.FunPDBeEntryByPDBMethodView.as_view(),
-    ),
     # PDB Entry related end-points
     # get a list of all PDB entries in the DB
     re_path(r"^pdbentry/$", views.PdbEntryViewSet.as_view({"get": "list"})),
