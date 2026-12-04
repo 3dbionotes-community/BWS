@@ -24,7 +24,7 @@ ALGORITHMS = [
     ("daq", "modelQuality", -1),
 ]
 ALGORITHM_NAMES = {name for name, _, _ in ALGORITHMS}
-
+HIDDEN_ALGORITHMS = {'daq'} #TODO: de-hide DAQ
 AA_PDB_RE = re.compile(r"^(?P<pdb>\d[a-z0-9]{3})\.(?P<algorithm>[a-z]+)\.aa\.pdb$")
 
 
@@ -127,4 +127,6 @@ def get_chain_tracks(tracks_dir, pdb, chain):
             doc = json.load(json_file)
     except FileNotFoundError:
         return None
-    return doc["maps"][doc["default_emdb"]].get(chain)
+    tracks = doc["maps"][doc["default_emdb"]].get(chain) or []
+    visible = [t for t in tracks if t["algorithm"] not in HIDDEN_ALGORITHMS]
+    return visible or None

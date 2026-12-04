@@ -6,7 +6,7 @@ import json
 from django.test import SimpleTestCase
 
 from .localres_table import get_table, read_table
-from .validation_tracks import build_pdb_document, get_chain_tracks, scan_emv_dir, write_json_atomic
+from .validation_tracks import build_pdb_document, get_chain_tracks, scan_emv_dir, write_json_atomic, HIDDEN_ALGORITHMS
 
 # Create your tests here.
 
@@ -83,7 +83,7 @@ class ValidationTracksTests(SimpleTestCase):
         self._write("emd-11328/6zow.fscqR.aa.pdb", [("CA", "ALA", "A", 27, 0.1)])  # ignored variant
         self._write("emd-27146/8d2q.fscq.aa.pdb", [("CA", "ALA", "A", 1, 0.1)])
         self._write("emd-29511/8d2q.fscq.aa.pdb", [("CA", "ALA", "A", 1, 0.2)])
-        self._write("emd-29511/8d2q.daq.aa.pdb", [("CA", "ALA", "A", 1, 0.3)])
+        self._write("emd-29511/8d2q.daq.aa.pdb", [("CA", "ALA", "A", 1, 0.3), ("CA", "ALA", "C", 1, 0.4)])
         for pdb, maps in scan_emv_dir(self.src).items():
             write_json_atomic(build_pdb_document(pdb, maps), os.path.join(self.out, pdb + ".json"))
 
@@ -120,3 +120,13 @@ class ValidationTracksTests(SimpleTestCase):
     def test_missing(self):
         self.assertIsNone(get_chain_tracks(self.out, "6zow", "Z"))
         self.assertIsNone(get_chain_tracks(self.out, "1abc", "A"))
+
+    def test_hidden_algorithms_kept_in_file_but_not_served(self):
+        self.assertIn("daq", HIDDEN_ALGORITHMS)
+        with open(os.path.join(self.out, "8d2q.json")) as f:
+            doc = json.load(f)
+        in_file = [t["algorithm"] for t in doc["maps"]["emd-29511"]["A"]]
+        self.assertEqual(in_file, ["fscq", "daq"])
+        served = get_chain_tracks(self.out, "8d2q", "A")
+        self.assertEqual([t["algorithm"] for t in served], ["fscq"])
+        self.assertIsNone(get_chain_tracks(self.out, "8d2q", "C"))  # only DAQ: nothing to serve

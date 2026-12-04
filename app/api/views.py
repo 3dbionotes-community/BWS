@@ -24,7 +24,7 @@ from django.db.models import Case, When, Value, BooleanField
 from haystack.query import SearchQuerySet
 import time
 from .localres_table import get_table as get_localres_table
-from .validation_tracks import get_chain_tracks
+from .validation_tracks import get_chain_tracks, HIDDEN_ALGORITHMS
 
 logger = logging.getLogger(__name__)
 
@@ -118,6 +118,8 @@ class PdbEntryAllAnnFromMapView(APIView, PdbEntryAnnFromMapsUtils):
         pdb_id = pdb_id + "." + modified_model
         for algFamily in ANN_TYPES_DICT:
             for algoName in ANN_TYPES_DICT[algFamily]:
+                if algoName in HIDDEN_ALGORITHMS:
+                    continue
                 modifiedPdbFname = ANN_TYPES_DICT[algFamily][algoName] % {
                     "pdb_id": pdb_id
                 }
@@ -137,8 +139,6 @@ class PdbEntryAllAnnFromMapView(APIView, PdbEntryAnnFromMapsUtils):
             return not_found_resp(pdb_id)
         return Response(responseData)
 
-
-#  ######################################################################
 
 class RefinedModelMethodViewSet(viewsets.GenericViewSet,
                                 mixins.ListModelMixin, mixins.RetrieveModelMixin
