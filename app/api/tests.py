@@ -6,7 +6,8 @@ import json
 from django.test import SimpleTestCase
 
 from .localres_table import get_table, read_table
-from .validation_tracks import build_pdb_document, get_chain_tracks, scan_emv_dir, write_json_atomic, HIDDEN_ALGORITHMS
+from .validation_tracks import (build_pdb_document, get_chain_tracks, merge_sources, read_vrs_values,
+                                scan_emv_dir, scan_vrs_dir, write_json_atomic, HIDDEN_ALGORITHMS)
 
 # Create your tests here.
 
@@ -130,3 +131,87 @@ class ValidationTracksTests(SimpleTestCase):
         served = get_chain_tracks(self.out, "8d2q", "A")
         self.assertEqual([t["algorithm"] for t in served], ["fscq"])
         self.assertIsNone(get_chain_tracks(self.out, "8d2q", "C"))  # only DAQ: nothing to serve
+
+
+def _vrs_json(chains):
+    """VRS per-residue JSON: {chain: [(residue number, value)]}."""
+    return {"resource": "test (VRS)", "entry": {}, "chains": [
+        {"name": name, "seqData": [{"resSeqName": "ALA", "resSeqNumber": n, "scoreValue": v} for n, v in residues]}
+        for name, residues in chains.items()]}
+
+
+class VrsTracksTests(SimpleTestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.emv = os.path.join(self.tmp.name, "emv")
+        self.vrs = os.path.join(self.tmp.name, "vrs")
+        self.out = os.path.join(self.tmp.name, "out")
+        os.makedirs(self.out)
+        # EMV: 7ap8 with two maps; emd-11850 will be replaced by VRS, emd-11851 stays EMV
+        self._emv("emd-11850/7ap8.deepres.aa.pdb", [("CA", "ALA", "A", 2, 9.0)])
+        self._emv("emd-11850/7ap8.monores.aa.pdb", [("CA", "ALA", "A", 2, 9.0)])
+        self._emv("emd-11851/7ap8.deepres.aa.pdb", [("CA", "ALA", "A", 2, 5.0)])
+        # VRS: emd-11850 / 7ap8 with DeepRes and MapQ (EMV-style names), one listed file missing
+        self._vrs("EMD-11850", "XmippProtDeepRes_EMD-11850_7ap8.json", {"A": [(2, 3.8), (1269, 3.23)], "N": [(45, 4.99)]})
+        self._vrs("EMD-11850", "emd_11850_pdb_7ap8_emv_mapq.json", {"A": [(2, 0.53)]})
+        self._json("EMD-11850/EMD-11850_7ap8_bws_summary.json", {
+            "emdb": "EMD-11850", "pdb": "7ap8",
+            "tracks": {"deepRes": "XmippProtDeepRes_EMD-11850_7ap8.json",
+                       "MapQ": "emd_11850_pdb_7ap8_emv_mapq.json",
+                       "FSCQ": "XmippProtValFit_EMD-11850_7ap8.json"}})  # not copied
+        maps, sources = merge_sources(scan_emv_dir(self.emv), scan_vrs_dir(self.vrs))
+        for pdb in maps:
+            write_json_atomic(build_pdb_document(pdb, maps[pdb], sources[pdb]), os.path.join(self.out, pdb + ".json"))
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _emv(self, relpath, rows):
+        path = os.path.join(self.emv, relpath)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            f.write("".join(_atom(i, *row) for i, row in enumerate(rows, start=1)))
+
+    def _json(self, relpath, doc):
+        path = os.path.join(self.vrs, relpath)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            json.dump(doc, f)
+
+    def _vrs(self, entry, fname, chains):
+        self._json(os.path.join(entry, fname), _vrs_json(chains))
+
+    def _doc(self, pdb):
+        with open(os.path.join(self.out, pdb + ".json")) as f:
+            return json.load(f)
+
+    def test_read_vrs_values(self):
+        path = os.path.join(self.tmp.name, "old_style.json")
+        with open(path, "w") as f:
+            json.dump({"chains": [{"name": "A ", "seqData": [  # old EMV style: padded chain and text values
+                {"resSeqName": "ALA", "resSeqNumber": "  2", "scoreValue": "  0.77"},
+                {"resSeqName": "SER", "resSeqNumber": 3, "scoreValue": None}]}]}, f)  # skipped
+        self.assertEqual(read_vrs_values(path), {"A": [("2", 0.77)]})
+
+    def test_scan_uses_summary_and_skips_missing_files(self):
+        found = scan_vrs_dir(self.vrs)
+        self.assertEqual(sorted(found["7ap8"]["emd-11850"]), ["deepres", "mapq"])
+
+    def test_vrs_replaces_the_whole_map(self):
+        doc = self._doc("7ap8")
+        self.assertEqual(doc["sources"], {"emd-11850": "VRS", "emd-11851": "EMV"})
+        algorithms = [t["algorithm"] for t in doc["maps"]["emd-11850"]["A"]]
+        self.assertEqual(algorithms, ["deepres", "mapq"])  # EMV monores is not mixed in
+
+    def test_vrs_values_in_viewer_format(self):
+        doc = self._doc("7ap8")
+        deepres = doc["maps"]["emd-11850"]["A"][0]
+        self.assertEqual(deepres["data"], [{"begin": "2", "value": 3.8}, {"begin": "1269", "value": 3.23}])
+        self.assertEqual(doc["maps"]["emd-11850"]["N"][0]["data"], [{"begin": "45", "value": 4.99}])
+
+    def test_default_map_and_source(self):
+        doc = self._doc("7ap8")
+        self.assertEqual(doc["default_emdb"], "emd-11850")  # two algorithms against one
+        self.assertEqual(doc["source"], "VRS")
+        served = get_chain_tracks(self.out, "7ap8", "A")
+        self.assertEqual([t["algorithm"] for t in served], ["deepres", "mapq"])

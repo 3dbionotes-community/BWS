@@ -16,6 +16,9 @@ EMV_DATA_DIR = os.path.join(PATH_DATA, EMV_BASEDIR)
 VALIDATION_TRACKS_BASEDIR = 'validation-tracks'
 VALIDATION_TRACKS_DIR = os.path.join(PATH_DATA, VALIDATION_TRACKS_BASEDIR)
 
+VRS_BASEDIR = 'vrs'  # one folder per EMDB entry (EMD-xxxxx) with the VRS summary and per-residue JSON
+VRS_DATA_DIR = os.path.join(PATH_DATA, VRS_BASEDIR)
+
 THORN_BASEDIR = "coronavirus_structural_task_force/"
 THORN_DATA_DIR = os.path.join(PATH_DATA, THORN_BASEDIR)
 

@@ -1,9 +1,12 @@
 """
 Per-residue validation tracks, prepared offline in the format the viewer expects.
 
-Source today: EMV generated `.aa.pdb` files (`<emdb>/<pdb>.<algorithm>.aa.pdb`), the same
-files LRS reads. For each PDB, one JSON with the tracks of every map it was
-validated against; the endpoint only reads it.
+Sources:
+  - EMV: `.aa.pdb` files (`<emdb>/<pdb>.<algorithm>.aa.pdb`), the same files LRS reads.
+  - VRS: per-residue JSON listed in each entry summary (`EMD-xxxxx/*_bws_summary.json`).
+For each PDB, one JSON with the tracks of every map it was validated against; the
+endpoint only reads it. Each map takes all its tracks from one source: VRS if it has
+data for that map, EMV otherwise.
 """
 import json
 import logging
@@ -27,6 +30,17 @@ ALGORITHM_NAMES = {name for name, _, _ in ALGORITHMS}
 HIDDEN_ALGORITHMS = {'daq'} #TODO: de-hide DAQ
 AA_PDB_RE = re.compile(r"^(?P<pdb>\d[a-z0-9]{3})\.(?P<algorithm>[a-z]+)\.aa\.pdb$")
 
+# Track names in the VRS summary -> algorithm names used here
+VRS_TRACKS = {
+    "deepRes": "deepres",
+    "monoRes": "monores",
+    "blocRes": "blocres",
+    "MapQ": "mapq",
+    "FSCQ": "fscq",
+    "DAQ": "daq",
+}
+VRS_SUMMARY_SUFFIX = "_bws_summary.json"
+
 
 def scan_emv_dir(source_dir):
     """
@@ -45,6 +59,49 @@ def scan_emv_dir(source_dir):
     return found
 
 
+def scan_vrs_dir(source_dir):
+    """
+    Walk <source_dir>/EMD-xxxxx/ once and read the summaries written by VRS.
+    Returns {pdb: {emdb: {algorithm: path}}}, like scan_emv_dir.
+    """
+    found = defaultdict(lambda: defaultdict(dict))
+    for entry in sorted(os.listdir(source_dir)):
+        entry_dir = os.path.join(source_dir, entry)
+        if not entry.lower().startswith("emd-") or not os.path.isdir(entry_dir):
+            continue
+        for fname in sorted(os.listdir(entry_dir)):
+            if not fname.endswith(VRS_SUMMARY_SUFFIX):
+                continue
+            with open(os.path.join(entry_dir, fname)) as json_file:
+                summary = json.load(json_file)
+            emdb, pdb = summary["emdb"].lower(), summary["pdb"].lower()
+            for track, track_file in summary.get("tracks", {}).items():
+                algorithm = VRS_TRACKS.get(track)
+                path = os.path.join(entry_dir, track_file)
+                if algorithm is None:
+                    continue
+                if not os.path.exists(path):
+                    logger.warning("%s: %s listed in the summary but missing", entry, track_file)
+                    continue
+                found[pdb][emdb][algorithm] = path
+    return found
+
+
+def merge_sources(emv, vrs):
+    """
+    Combine the scans of both sources. A map with VRS data takes all its tracks from VRS.
+    Returns ({pdb: {emdb: {algorithm: path}}}, {pdb: {emdb: source}}).
+    """
+    maps = defaultdict(dict)
+    sources = defaultdict(dict)
+    for source, found in (("EMV", emv), ("VRS", vrs)):  # VRS last, so it replaces EMV
+        for pdb, pdb_maps in found.items():
+            for emdb, files in pdb_maps.items():
+                maps[pdb][emdb] = files
+                sources[pdb][emdb] = source
+    return maps, sources
+
+
 def read_ca_values(path):
     """
     {chain: [(residue number, value)]} from the CA atoms of an .aa.pdb.
@@ -61,6 +118,30 @@ def read_ca_values(path):
                 continue
             chains[line[21]].append((line[22:26].strip(), value))
     return chains
+
+
+def read_vrs_values(path):
+    """
+    {chain: [(residue number, value)]} from a VRS per-residue JSON
+    (chains -> seqData -> resSeqNumber, scoreValue).
+    VRS gives the median of the atoms of each residue (EMV .aa.pdb: the CA atom).
+    """
+    with open(path) as json_file:
+        doc = json.load(json_file)
+    chains = defaultdict(list)
+    for chain in doc.get("chains", []):
+        for residue in chain.get("seqData", []):
+            try:
+                value = float(residue["scoreValue"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            chains[str(chain["name"]).strip()].append((str(residue["resSeqNumber"]).strip(), value))
+    return chains
+
+
+def read_values(path):
+    """Reader by file type: VRS JSON or EMV .aa.pdb."""
+    return read_vrs_values(path) if path.endswith(".json") else read_ca_values(path)
 
 
 def make_track(algorithm, algo_type, threshold, chain, residues):
@@ -83,7 +164,7 @@ def build_map_tracks(files):
         path = files.get(algorithm)
         if path is None:
             continue
-        for chain, residues in read_ca_values(path).items():
+        for chain, residues in read_values(path).items():
             tracks[chain].append(make_track(algorithm, algo_type, threshold, chain, residues))
     return dict(tracks)
 
@@ -93,8 +174,12 @@ def choose_default_map(maps):
     return max(maps, key=lambda emdb: (len(maps[emdb]), int(emdb.split("-")[1])))
 
 
-def build_pdb_document(pdb, maps, source="EMV"):
-    """maps: {emdb: {algorithm: path}} -> document to save, or None if no data."""
+def build_pdb_document(pdb, maps, sources=None):
+    """
+    maps: {emdb: {algorithm: path}}; sources: {emdb: "EMV" | "VRS"} (default: all EMV).
+    Returns the document to save, or None if no data.
+    """
+    sources = sources or {}
     doc_maps = {}
     for emdb, files in maps.items():
         tracks = build_map_tracks(files)
@@ -103,10 +188,13 @@ def build_pdb_document(pdb, maps, source="EMV"):
     if not doc_maps:
         return None
     available = {emdb: maps[emdb] for emdb in doc_maps}
+    default_emdb = choose_default_map(available)
+    doc_sources = {emdb: sources.get(emdb, "EMV") for emdb in doc_maps}
     return {
         "pdb": pdb,
-        "source": source,
-        "default_emdb": choose_default_map(available),
+        "source": doc_sources[default_emdb],  # source of the default map
+        "sources": doc_sources,
+        "default_emdb": default_emdb,
         "maps": doc_maps,
     }
 
