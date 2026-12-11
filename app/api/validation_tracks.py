@@ -5,8 +5,11 @@ Sources:
   - EMV: `.aa.pdb` files (`<emdb>/<pdb>.<algorithm>.aa.pdb`), the same files LRS reads.
   - VRS: per-residue JSON listed in each entry summary (`EMD-xxxxx/*_bws_summary.json`).
 For each PDB, one JSON with the tracks of every map it was validated against; the
-endpoint only reads it. Each map takes all its tracks from one source: VRS if it has
-data for that map, EMV otherwise.
+endpoint only reads it.
+
+EMV is frozen: its tracks are built once from the .aa.pdb files. VRS is merged into those
+documents as its entries arrive: a VRS map always replaces the whole EMV map (never mixed),
+even if it has fewer algorithms (what VRS computes for a map is what is shown).
 """
 import json
 import logging
@@ -87,21 +90,6 @@ def scan_vrs_dir(source_dir):
     return found
 
 
-def merge_sources(emv, vrs):
-    """
-    Combine the scans of both sources. A map with VRS data takes all its tracks from VRS.
-    Returns ({pdb: {emdb: {algorithm: path}}}, {pdb: {emdb: source}}).
-    """
-    maps = defaultdict(dict)
-    sources = defaultdict(dict)
-    for source, found in (("EMV", emv), ("VRS", vrs)):  # VRS last, so it replaces EMV
-        for pdb, pdb_maps in found.items():
-            for emdb, files in pdb_maps.items():
-                maps[pdb][emdb] = files
-                sources[pdb][emdb] = source
-    return maps, sources
-
-
 def read_ca_values(path):
     """
     {chain: [(residue number, value)]} from the CA atoms of an .aa.pdb.
@@ -169,17 +157,30 @@ def build_map_tracks(files):
     return dict(tracks)
 
 
-def choose_default_map(maps):
-    """Map with most algorithms; on a tie, the highest EMDB number (most recent)."""
-    return max(maps, key=lambda emdb: (len(maps[emdb]), int(emdb.split("-")[1])))
+def choose_default_map(algorithm_counts):
+    """{emdb: number of algorithms} -> map with most algorithms; on a tie, the highest EMDB number (most recent)."""
+    return max(algorithm_counts, key=lambda emdb: (algorithm_counts[emdb], int(emdb.split("-")[1])))
 
 
-def build_pdb_document(pdb, maps, sources=None):
-    """
-    maps: {emdb: {algorithm: path}}; sources: {emdb: "EMV" | "VRS"} (default: all EMV).
-    Returns the document to save, or None if no data.
-    """
-    sources = sources or {}
+def map_algorithms(map_tracks):
+    """{chain: [track, ...]} of one map -> set of its algorithms."""
+    return {track["algorithm"] for tracks in map_tracks.values() for track in tracks}
+
+
+def make_document(pdb, maps, sources):
+    """maps: {emdb: {chain: [track, ...]}}; sources: {emdb: "EMV" | "VRS"}."""
+    default_emdb = choose_default_map({emdb: len(map_algorithms(tracks)) for emdb, tracks in maps.items()})
+    return {
+        "pdb": pdb,
+        "source": sources[default_emdb],  # source of the default map
+        "sources": sources,
+        "default_emdb": default_emdb,
+        "maps": maps,
+    }
+
+
+def build_pdb_document(pdb, maps, source="EMV"):
+    """maps: {emdb: {algorithm: path}} -> document to save, or None if no data."""
     doc_maps = {}
     for emdb, files in maps.items():
         tracks = build_map_tracks(files)
@@ -187,16 +188,41 @@ def build_pdb_document(pdb, maps, sources=None):
             doc_maps[emdb] = tracks
     if not doc_maps:
         return None
-    available = {emdb: maps[emdb] for emdb in doc_maps}
-    default_emdb = choose_default_map(available)
-    doc_sources = {emdb: sources.get(emdb, "EMV") for emdb in doc_maps}
-    return {
-        "pdb": pdb,
-        "source": doc_sources[default_emdb],  # source of the default map
-        "sources": doc_sources,
-        "default_emdb": default_emdb,
-        "maps": doc_maps,
-    }
+    return make_document(pdb, doc_maps, {emdb: source for emdb in doc_maps})
+
+
+def document_sources(doc):
+    """Source of each map; documents built before VRS only have the top-level "source"."""
+    return doc.get("sources") or {emdb: doc.get("source", "EMV") for emdb in doc["maps"]}
+
+
+def merge_vrs_maps(doc, pdb, vrs_maps):
+    """
+    Merge the VRS maps of one PDB ({emdb: {algorithm: path}}) into its current document (or None).
+    Each VRS map replaces the whole existing map. Returns the new document, or None if no VRS map had data.
+    """
+    maps = dict(doc["maps"]) if doc else {}
+    sources = document_sources(doc) if doc else {}
+    changed = False
+    for emdb, files in sorted(vrs_maps.items()):
+        tracks = build_map_tracks(files)
+        if not tracks:
+            continue
+        maps[emdb] = tracks
+        sources[emdb] = "VRS"
+        changed = True
+    if not changed:
+        return None
+    return make_document(pdb, maps, sources)
+
+
+def read_document(tracks_dir, pdb):
+    """Current per-PDB document, or None."""
+    try:
+        with open(os.path.join(tracks_dir, "%s.json" % pdb.lower())) as json_file:
+            return json.load(json_file)
+    except FileNotFoundError:
+        return None
 
 
 def write_json_atomic(doc, path):
