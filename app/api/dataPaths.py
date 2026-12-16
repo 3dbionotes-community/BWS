@@ -19,6 +19,10 @@ VALIDATION_TRACKS_DIR = os.path.join(PATH_DATA, VALIDATION_TRACKS_BASEDIR)
 VRS_BASEDIR = 'vrs'  # one folder per EMDB entry (EMD-xxxxx) with the VRS summary and per-residue JSON
 VRS_DATA_DIR = os.path.join(PATH_DATA, VRS_BASEDIR)
 
+# Local-resolution consensus: combined table (VRS first, then EMV)
+LOCALRES_TABLE_FILE = os.path.join(PATH_DATA, 'validation-localres.tsv')
+EMV_LOCALRES_TABLE_FILE = os.path.join(EMDB_DATA_DIR, 'statistics', 'emv_localResolution_stats.csv')
+
 THORN_BASEDIR = "coronavirus_structural_task_force/"
 THORN_DATA_DIR = os.path.join(PATH_DATA, THORN_BASEDIR)
 

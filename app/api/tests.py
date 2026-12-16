@@ -5,7 +5,8 @@ import time
 import json
 from django.test import SimpleTestCase
 
-from .localres_table import get_table, read_table
+from .localres_table import (combine, consensus_content, get_table, rank_content, read_table,
+                             read_vrs_consensus, write_table)
 from .validation_tracks import (build_pdb_document, get_chain_tracks, merge_vrs_maps, read_document,
                                 read_vrs_values, scan_emv_dir, scan_vrs_dir, write_json_atomic,
                                 HIDDEN_ALGORITHMS)
@@ -229,3 +230,99 @@ class VrsTracksTests(SimpleTestCase):
     def test_pdb_only_in_vrs(self):
         doc = merge_vrs_maps(None, "9xyz", {"emd-1": {"deepres": self.found["7ap8"]["emd-11852"]["deepres"]}})
         self.assertEqual((doc["sources"], doc["default_emdb"]), ({"emd-1": "VRS"}, "emd-1"))
+
+
+def _summary(emdb, pdb, consensus, date="2026-12-11", sampling=1.0):
+    return {"summary_version": 2, "source": "VRS", "emdb": emdb, "pdb": pdb, "date": date,
+            "sampling": sampling, "consensus": consensus, "tracks": {}}
+
+
+class CombinedLocalResTableTests(SimpleTestCase):
+    """VRS consensus first, EMV table for the rest; one ranking for both."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.emv_path = os.path.join(self.tmp.name, "emv.csv")
+        with open(self.emv_path, "w") as f:
+            f.write(TABLE)
+        self.vrs = os.path.join(self.tmp.name, "vrs")
+        # emd-0002: VRS replaces EMV
+        self._summary("EMD-0002", "1abc", {"median": 2.6, "q25": 2.1, "q75": 3.1,
+                                           "methods": ["blocRes", "deepRes", "monoRes"], "n_methods": 3})
+        # emd-0003: VRS without consensus (no .atom.pdb yet): EMV kept
+        self._summary("EMD-0003", "2abc", None)
+        # emd-0007: only in VRS, two models: the one with more methods wins, even if older
+        self._summary("EMD-0007", "3abc", {"median": 5.0, "q25": 4.0, "q75": 6.0, "methods": ["deepRes"]},
+                      date="2026-12-01")
+        self._summary("EMD-0007", "4abc", {"median": 4.5, "q25": 4.0, "q75": 5.0,
+                                           "methods": ["deepRes", "monoRes"], "n_methods": 2},
+                      date="2026-11-01")
+        # emd-0008: same number of methods: the most recent wins
+        self._summary("EMD-0008", "5abc", {"median": 3.0, "q25": 2.0, "q75": 4.0, "methods": ["deepRes"]},
+                      date="2026-10-01")
+        self._summary("EMD-0008", "6abc", {"median": 3.3, "q25": 2.3, "q75": 4.3, "methods": ["monoRes"]},
+                      date="2026-12-01")
+        # unreadable summary: skipped
+        os.makedirs(os.path.join(self.vrs, "EMD-0009"))
+        with open(os.path.join(self.vrs, "EMD-0009", "EMD-0009_7abc_bws_summary.json"), "w") as f:
+            f.write("{not json")
+
+        self.emv_table = read_table(self.emv_path)
+        self.vrs_rows, self.without = read_vrs_consensus(self.vrs)
+        self.out = os.path.join(self.tmp.name, "combined.tsv")
+        write_table(combine(self.emv_table, self.vrs_rows), self.out)
+        self.table = read_table(self.out)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _summary(self, emdb, pdb, consensus, **kwargs):
+        os.makedirs(os.path.join(self.vrs, emdb), exist_ok=True)
+        with open(os.path.join(self.vrs, emdb, "%s_%s_bws_summary.json" % (emdb, pdb)), "w") as f:
+            json.dump(_summary(emdb, pdb, consensus, **kwargs), f)
+
+    def test_emv_table_still_readable_and_defaults_to_emv(self):
+        row = self.emv_table.get("emd-0001")
+        self.assertEqual((row.source, row.date, row.methods), ("EMV", None, ()))
+        self.assertEqual(self.emv_table.row_date(row), self.emv_table.date)
+
+    def test_vrs_rows_and_choice_between_models(self):
+        self.assertEqual(sorted(self.vrs_rows), ["emd-0002", "emd-0007", "emd-0008"])
+        self.assertEqual(self.without, 1)
+        self.assertEqual(self.vrs_rows["emd-0007"].pdb, "4abc")  # more methods
+        self.assertEqual(self.vrs_rows["emd-0008"].pdb, "6abc")  # same methods, more recent
+        self.assertEqual(self.vrs_rows["emd-0008"].n_methods, 1)  # from "methods" if n_methods missing
+
+    def test_combined_table(self):
+        self.assertEqual(self.table.sources, {"EMV": 2, "VRS": 3})  # emd-0001, 0003 / 0002, 0007, 0008
+        vrs = self.table.get("EMD-0002")
+        self.assertEqual((vrs.source, vrs.median, vrs.quartile25, vrs.quartile75), ("VRS", 2.6, 2.1, 3.1))
+        self.assertEqual((vrs.methods, vrs.n_methods, vrs.sampling, vrs.pdb, vrs.date),
+                         (("blocRes", "deepRes", "monoRes"), 3, 1.0, "1abc", "2026-12-11"))
+        emv = self.table.get("emd-0003")
+        self.assertEqual((emv.source, emv.median, emv.date), ("EMV", 4.0, self.emv_table.date))
+        self.assertEqual(self.table.duplicates + self.table.skipped, 0)
+
+    def test_consensus_response(self):
+        vrs = consensus_content("emd-0002", self.table.get("emd-0002"), self.table,
+                                emv_stats={"data": {"sampling": 9.9}})  # ignored for VRS rows
+        self.assertEqual((vrs["source"], vrs["resource"]), ("VRS", "VRS-LocalResolution-Consensus"))
+        self.assertEqual(vrs["data"]["sampling"], 1.0)
+        self.assertEqual(vrs["data"]["metrics"][0], {"resolutionMedian": 2.6, "unit": "Angstrom"})
+        self.assertEqual((vrs["data"]["n_methods"], vrs["entry"]["model"], vrs["entry"]["date"]),
+                         (3, "1abc", "2026-12-11"))
+        self.assertIsInstance(vrs["software_version"], str)  # required by the viewer
+        emv = consensus_content("emd-0003", self.table.get("emd-0003"), self.table,
+                                emv_stats={"software_version": "0.7.2", "data": {"sampling": 1.05},
+                                           "warnings": ["w"]})
+        self.assertEqual((emv["source"], emv["data"]["sampling"], emv["warnings"]), ("EMV", 1.05, ["w"]))
+        self.assertNotIn("sampling", consensus_content("emd-0001", self.table.get("emd-0001"),
+                                                       self.table)["data"])
+
+    def test_rank_over_both_sources(self):
+        rank = rank_content("emd-0002", self.table.get("emd-0002"), self.table)
+        # medians: 2.0 (EMV), 2.6 (VRS), 3.3 (VRS), 4.0 (EMV), 4.5 (VRS)
+        self.assertEqual(rank["data"]["rank"], 40)
+        self.assertEqual(rank["data"]["n_entries"], 5)
+        self.assertEqual(rank["data"]["n_entries_by_source"], {"EMV": 2, "VRS": 3})
+        self.assertEqual(rank["source"], "VRS")

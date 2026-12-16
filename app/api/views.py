@@ -23,8 +23,8 @@ from django.shortcuts import get_object_or_404
 from django.db.models import Case, When, Value, BooleanField
 from haystack.query import SearchQuerySet
 import time
-from .localres_table import get_table as get_localres_table
 from .validation_tracks import get_chain_tracks, HIDDEN_ALGORITHMS
+from .localres_table import consensus_content, get_table as get_localres_table, rank_content
 
 logger = logging.getLogger(__name__)
 
@@ -38,7 +38,6 @@ BLOCRES_FNAME_TEMPLATE = "%(pdb_id)s.blocres.aa.pdb"
 MAPQ_FNAME_TEMPLATE = "%(pdb_id)s.mapq.aa.pdb"
 DAQ_FNAME_TEMPLATE = "%(pdb_id)s.daq.aa.pdb"
 FSCQ_TEMPLATE = "%(pdb_id)s.fscq.aa.pdb"
-LOCALRES_HISTORY_FILE = 'emv_localResolution_stats.csv'
 ANN_TYPES_DICT = {
     "localResolution": {
         "deepres": DEEP_RES_FNAME_TEMPLATE,
@@ -89,7 +88,6 @@ def validate_chain_id(chain_id):
 def raise_if_path_traversal_attempt(path, filepath):
     if not os.path.commonprefix([filepath, path]) == path:
         raise Exception("Path Traversal Attempt")
-
 
 class PdbEntryAllAnnFromMapView(APIView, PdbEntryAnnFromMapsUtils):
     """
@@ -740,9 +738,13 @@ class EmvMapQDataAveragesView(APIView):
 
 
 def _getLocalResTable():
-    """Global consensus resolution table."""
-    return get_localres_table(
-        os.path.join(EMDB_DATA_DIR, 'statistics', LOCALRES_HISTORY_FILE))
+    """
+    Global consensus resolution table: the combined VRS + EMV table built by
+    `manage.py build_localres_table`; the EMV table alone until it has been built.
+    """
+    if os.path.exists(LOCALRES_TABLE_FILE):
+        return get_localres_table(LOCALRES_TABLE_FILE)
+    return get_localres_table(EMV_LOCALRES_TABLE_FILE)
 
 
 def _getEntryStatsJson(db_id):
@@ -783,31 +785,9 @@ class EmvDataLocalresConsensus(APIView):
         if row is None:
             return not_found_resp(db_id)
 
-        stats = _getEntryStatsJson(db_id) or {}
-        stats_data = stats.get("data", {})
-
-        data = {"threshold": 2}
-        if "sampling" in stats_data:
-            data["sampling"] = stats_data["sampling"]
-        data["metrics"] = [
-            {"resolutionMedian": row.median, "unit": "Angstrom"},
-            {"quartile25": row.quartile25, "unit": "Angstrom"},
-            {"quartile75": row.quartile75, "unit": "Angstrom"},
-        ]
-
-        content = {
-            "resource": "EMV-LocalResolution-Consensus",
-            "method_type": "Local Resolution Consensus",
-            "software_version": stats.get("software_version", "0.7.2"),
-            "entry": {
-                "date": table.date,
-                "volume_map": db_id,
-            },
-            "data": data,
-            "warnings": stats.get("warnings", []),
-            "errors": stats.get("errors", []),
-        }
-        return Response(content, status=status.HTTP_200_OK)
+        emv_stats = _getEntryStatsJson(db_id) if row.source == "EMV" else None
+        return Response(consensus_content(db_id, row, table, emv_stats),
+                        status=status.HTTP_200_OK)
 
 
 class EmvDataLocalresRank(APIView):
@@ -830,21 +810,7 @@ class EmvDataLocalresRank(APIView):
         if row is None:
             return not_found_resp(db_id)
 
-        content = {
-            "resource": "EMV-LocalResolution-DB_Rank",
-            "method_type": "Local Resolution",
-            "software_version": "0.7.2",
-            "entry": {
-                "date": table.date,
-                "volume_map": db_id,
-            },
-            "data": {
-                "resolution": row.median,
-                "rank": table.rank(row.median),
-                "n_entries": len(table.rows),
-            },
-        }
-        return Response(content, status=status.HTTP_200_OK)
+        return Response(rank_content(db_id, row, table), status=status.HTTP_200_OK)
 
 
 class OntologyViewSet(viewsets.ModelViewSet):
